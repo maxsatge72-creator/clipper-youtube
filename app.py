@@ -139,12 +139,34 @@ def ass_time(seconds: float) -> str:
     return f"{hours}:{minutes:02}:{secs:02}.{millis // 10:02}"
 
 
+EMOJI_KEYWORDS = [
+    (re.compile(r"\b(amour|aime\w*|ador\w*|love)\b", re.IGNORECASE), "❤️"),
+    (re.compile(r"\b(rire|drôle|drole|marrant\w*|funny|laugh\w*)\b", re.IGNORECASE), "😂"),
+    (re.compile(r"\b(incroyable|génial|genial|wow|amazing|awesome)\b", re.IGNORECASE), "🔥"),
+    (re.compile(r"\b(pourquoi|comment|réfléch\w*|question|why|think\w*)\b", re.IGNORECASE), "🤔"),
+    (re.compile(r"\b(argent|euro\w*|dollar\w*|prix|coût|cout|money|rich\w*)\b", re.IGNORECASE), "💸"),
+    (re.compile(r"\b(danger|attention|risque|erreur|problème|probleme|warning|mistake)\b", re.IGNORECASE), "⚠️"),
+    (re.compile(r"\b(bravo|gagn\w*|victoire|succès|succes|réussi|reussi|win\w*)\b", re.IGNORECASE), "🎉"),
+    (re.compile(r"\b(secret|chut|silence|secret\w*)\b", re.IGNORECASE), "🤫"),
+    (re.compile(r"\b(idée|idee|astuce|conseil|apprend\w*|tip\w*)\b", re.IGNORECASE), "💡"),
+    (re.compile(r"\b(triste|tristesse|pleur\w*|sad|cry\w*)\b", re.IGNORECASE), "😢"),
+]
+
+
+def emoji_for_word(text: str) -> str:
+    for pattern, emoji in EMOJI_KEYWORDS:
+        if pattern.search(text):
+            return emoji
+    return ""
+
+
 def write_dynamic_ass(
     segments: list[dict],
     start: float,
     end: float,
     path: Path,
     layout: str,
+    add_emojis: bool,
 ) -> None:
     if layout == "Paysage conservé + texte en bas":
         font_size = 58
@@ -205,8 +227,14 @@ def write_dynamic_ass(
             text = word["text"].strip()
             text = text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
             if text:
+                emoji = emoji_for_word(text) if add_emojis else ""
+                emoji_text = (
+                    f" {{\\fnNoto Color Emoji\\fs56}}{emoji}{{\\r}}"
+                    if emoji
+                    else ""
+                )
                 parts.append(
-                    f"{{\\kf{duration_centiseconds}}}{text}"
+                    f"{{\\kf{duration_centiseconds}}}{text}{emoji_text}"
                 )
         if not parts:
             continue
@@ -225,6 +253,7 @@ def create_clips(
     model_size: str,
     language: str,
     layout: str,
+    add_emojis: bool,
     uploaded_video_name: str | None = None,
     uploaded_video: BinaryIO | None = None,
 ) -> tuple[bytes, list[dict]]:
@@ -321,7 +350,10 @@ def create_clips(
             stem = f"clip_{number:02}_{int(clip['start'])}s"
             output = work / f"{stem}.mp4"
             ass_path = work / f"{stem}.ass"
-            write_dynamic_ass(transcript_segments, clip["start"], clip["end"], ass_path, layout)
+            write_dynamic_ass(
+                transcript_segments, clip["start"], clip["end"], ass_path,
+                layout, add_emojis,
+            )
             command = [
                 "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
                 "-ss", f"{clip['start']:.3f}", "-i", str(video), "-t", f"{duration:.3f}",
@@ -385,6 +417,7 @@ with st.form("clip-form"):
         ["Vertical recadré", "Paysage conservé + texte en bas"],
         help="Le mode paysage garde la vidéo entière dans son format d’origine en haut, avec les sous-titres dynamiques dans un panneau en bas.",
     )
+    add_emojis = st.checkbox("Ajouter des emojis sur certains mots-clés", value=True)
     submitted = st.form_submit_button("Créer mes clips", type="primary")
 
 if submitted:
@@ -400,7 +433,7 @@ if submitted:
             with st.spinner("Transcription et création des clips… La première transcription peut prendre du temps."):
                 archive, clips = create_clips(
                     url, clip_count, minimum, maximum, model_size, languages[language_choice],
-                    layout,
+                    layout, add_emojis,
                     uploaded_file.name if uploaded_file else None,
                     uploaded_file if uploaded_file else None,
                 )
