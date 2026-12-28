@@ -361,10 +361,10 @@ def create_clips(
                 filter_graph = (
                     "[0:v]split=2[base][land];"
                     f"[base]fps=30,scale={width // 4}:{height // 4}:force_original_aspect_ratio=increase,"
-                    f"crop={width // 4}:{height // 4},boxblur=5:2,scale={width}:{height}[bg];"
+                    f"crop={width // 4}:{height // 4},boxblur=5:2,scale={width}:{height},"
+                    "drawbox=x=0:y=0:w=iw:h=ih:color=black@0.18:t=fill[bg];"
                     f"[land]fps=30,scale={width}:{int(height * 0.615)}:force_original_aspect_ratio=decrease[fg];"
                     "[bg][fg]overlay=(W-w)/2:(H-h)/2,"
-                    f"drawbox=y={int(height * 0.72)}:h={height - int(height * 0.72)}:color=black@0.28:t=fill,"
                     f"ass='{ass_path.as_posix()}'[outv]"
                 )
                 command.extend(["-filter_complex", filter_graph, "-map", "[outv]", "-map", "0:a?"])
