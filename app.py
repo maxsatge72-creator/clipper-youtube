@@ -169,10 +169,10 @@ def write_dynamic_ass(
     add_emojis: bool,
 ) -> None:
     if layout == "Paysage conservé + texte en bas":
-        font_size = 58
-        margin_v = 245
+        font_size = 78
+        margin_v = 235
     else:
-        font_size = 70
+        font_size = 82
         margin_v = 390
     header = (
         "[Script Info]\n"
@@ -210,38 +210,41 @@ def write_dynamic_ass(
             words.append({"start": word_start, "end": word_end, "text": text})
 
     for index in range(0, len(words), 3):
-        chunk = words[index:index + 3]
-        clip_words = [
-            word for word in chunk
-            if word["end"] > start and word["start"] < end
-        ]
+        clip_words = [word for word in words[index:index + 3] if word["end"] > start and word["start"] < end]
         if not clip_words:
             continue
-        chunk_start = max(start, clip_words[0]["start"])
-        chunk_end = min(end, clip_words[-1]["end"])
-        parts: list[str] = []
+        visible_words: list[dict] = []
         for word in clip_words:
-            word_start = max(0.0, word["start"] - start)
-            word_end = max(word_start + 0.05, word["end"] - start)
-            duration_centiseconds = max(1, round((word_end - word_start) * 100))
             text = word["text"].strip()
-            text = text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
             if text:
-                emoji = emoji_for_word(text) if add_emojis else ""
-                emoji_text = (
-                    f" {{\\fnNoto Color Emoji\\fs56}}{emoji}{{\\r}}"
-                    if emoji
-                    else ""
-                )
-                parts.append(
-                    f"{{\\kf{duration_centiseconds}}}{text}{emoji_text}"
-                )
-        if not parts:
-            continue
-        events.append(
-            f"Dialogue: 0,{ass_time(chunk_start - start)},"
-            f"{ass_time(chunk_end - start)},Captions,,0,0,0,,{' '.join(parts)}"
-        )
+                visible_words.append({**word, "caption": text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")})
+
+        for word_index, word in enumerate(visible_words):
+            event_start = max(start, word["start"])
+            event_end = min(
+                end,
+                visible_words[word_index + 1]["start"] if word_index + 1 < len(visible_words) else word["end"],
+            )
+            if event_end <= event_start:
+                event_end = min(end, word["end"])
+            if event_end <= event_start:
+                continue
+
+            parts = [previous["caption"] for previous in visible_words[:word_index]]
+            duration_centiseconds = max(1, round((word["end"] - word["start"]) * 100))
+            animation = (
+                f"\\kf{duration_centiseconds}\\1c&H0000FFFF&"
+                "\\fscx72\\fscy72\\alpha&HFF&"
+                "\\t(0,110,\\alpha&H00&\\fscx112\\fscy112)"
+                "\\t(110,190,\\fscx100\\fscy100)"
+            )
+            emoji = emoji_for_word(word["text"]) if add_emojis else ""
+            emoji_text = f" {{\\fnNoto Color Emoji\\fs60}}{emoji}{{\\r}}" if emoji else ""
+            parts.append(f"{{{animation}}}{word['caption']}{emoji_text}")
+            events.append(
+                f"Dialogue: 0,{ass_time(event_start - start)},"
+                f"{ass_time(event_end - start)},Captions,,0,0,0,,{' '.join(parts)}"
+            )
     path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
 
 
@@ -382,8 +385,8 @@ def create_clips(
                     f"[base]fps=30,scale={width // 4}:{height // 4}:force_original_aspect_ratio=increase,"
                     f"crop={width // 4}:{height // 4},boxblur=5:2,scale={width}:{height}[bg];"
                     f"[land]fps=30,scale={width}:{int(height * 0.615)}:force_original_aspect_ratio=decrease[fg];"
-                    "[bg][fg]overlay=(W-w)/2:0,"
-                    f"drawbox=y={int(height * 0.635)}:h={height - int(height * 0.635)}:color=black@0.62:t=fill,"
+                    "[bg][fg]overlay=(W-w)/2:(H-h)/2,"
+                    f"drawbox=y={int(height * 0.72)}:h={height - int(height * 0.72)}:color=black@0.68:t=fill,"
                     f"ass='{ass_path.as_posix()}'[outv]"
                 )
                 command.extend(["-filter_complex", filter_graph, "-map", "[outv]", "-map", "0:a?"])
