@@ -9,6 +9,7 @@ import zipfile
 from pathlib import Path
 from urllib.parse import urlparse
 
+import numpy as np
 import streamlit as st
 import yt_dlp
 from faster_whisper import WhisperModel
@@ -135,19 +136,22 @@ def create_clips(
                 raise RuntimeError("Aucun fichier vidéo n’a été créé.")
             video = max(videos, key=lambda path: path.stat().st_size)
 
-        audio = work / "audio.wav"
+        audio = work / "audio.pcm"
         extraction = subprocess.run(
-            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(video), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(audio)],
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(video), "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "-acodec", "pcm_f32le", str(audio)],
             capture_output=True,
             text=True,
         )
         if extraction.returncode or not audio.exists():
             detail = extraction.stderr.strip() or "Aucune piste audio lisible n’a été trouvée."
             raise RuntimeError(f"Impossible de lire la vidéo ou d’en extraire l’audio : {detail}")
+        audio_samples = np.fromfile(audio, dtype=np.float32)
+        if audio_samples.size == 0:
+            raise RuntimeError("Aucun son n’a été détecté dans cette vidéo.")
 
         try:
             model = load_model(model_size)
-            transcript, _ = model.transcribe(str(audio), language=language or None, vad_filter=True, beam_size=5)
+            transcript, _ = model.transcribe(audio_samples, language=language or None, vad_filter=True, beam_size=5)
             transcript_segments = [
                 {"start": float(item.start), "end": float(item.end), "text": item.text.strip()}
                 for item in transcript
