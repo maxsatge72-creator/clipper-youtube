@@ -34,17 +34,46 @@ def valid_youtube_url(value: str) -> bool:
     return host in {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be", "www.youtu.be"}
 
 
-def choose_clips(segments: list[dict], count: int, minimum: int, maximum: int) -> list[dict]:
+def parse_timecode(value: str, label: str, allow_empty: bool = False) -> float | None:
+    value = value.strip()
+    if not value and allow_empty:
+        return None
+
+    parts = value.split(":")
+    if len(parts) not in {2, 3} or any(not part.isdigit() for part in parts):
+        raise ValueError(f"{label} : indique le temps au format MM:SS ou HH:MM:SS.")
+
+    numbers = [int(part) for part in parts]
+    if numbers[-1] >= 60 or (len(numbers) == 3 and numbers[-2] >= 60):
+        raise ValueError(f"{label} : les secondes et minutes doivent être inférieures à 60.")
+
+    if len(numbers) == 2:
+        minutes, seconds = numbers
+        return float(minutes * 60 + seconds)
+    hours, minutes, seconds = numbers
+    return float(hours * 3600 + minutes * 60 + seconds)
+
+
+def choose_clips(
+    segments: list[dict],
+    count: int,
+    minimum: int,
+    maximum: int,
+    range_start: float = 0,
+    range_end: float = float("inf"),
+) -> list[dict]:
     units = transcript_units(segments)
     if not units:
         return []
 
     candidates: list[dict] = []
     for first in range(len(units)):
-        start = max(0, units[first]["start"] - 0.15)
+        start = max(range_start, units[first]["start"] - 0.15)
         text_parts: list[str] = []
         for last in range(first, len(units)):
-            end = units[last]["end"] + 0.25
+            if units[last]["start"] >= range_end:
+                break
+            end = min(range_end, units[last]["end"] + 0.25)
             duration = end - start
             if duration > maximum:
                 break
@@ -138,10 +167,11 @@ def choose_sequential_clips(
     minimum: int,
     maximum: int,
     video_duration: float,
+    range_start: float = 0,
 ) -> list[dict]:
     units = transcript_units(segments)
     clips: list[dict] = []
-    clip_start = 0.0
+    clip_start = range_start
     for _ in range(count):
         if clip_start >= video_duration:
             break
@@ -409,6 +439,8 @@ def create_clips(
     selection_mode: str,
     title_override: str,
     output_size: tuple[int, int],
+    range_start: float = 0,
+    range_end: float | None = None,
     uploaded_video_name: str | None = None,
     uploaded_video: BinaryIO | None = None,
     progress_callback: Callable[[str, float], None] | None = None,
@@ -458,10 +490,24 @@ def create_clips(
             video = max(videos, key=lambda path: path.stat().st_size)
 
         total_duration = video_duration(video)
+        effective_range_end = total_duration if range_end is None else range_end
+        if range_start >= total_duration:
+            raise RuntimeError("Le début de la zone est après la fin de la vidéo.")
+        if effective_range_end > total_duration:
+            raise RuntimeError("La fin de la zone dépasse la durée de la vidéo.")
+        if effective_range_end <= range_start:
+            raise RuntimeError("La fin de la zone doit être après son début.")
+
         report("Extraction de l’audio…", 0.08)
         audio = work / "audio.pcm"
         extraction = subprocess.run(
-            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(video), "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "-acodec", "pcm_f32le", str(audio)],
+            [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                "-ss", f"{range_start:.3f}", "-i", str(video),
+                "-t", f"{effective_range_end - range_start:.3f}",
+                "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000",
+                "-f", "f32le", "-acodec", "pcm_f32le", str(audio),
+            ],
             capture_output=True,
             text=True,
         )
@@ -499,10 +545,17 @@ def create_clips(
                 ]
                 transcript_segments.append(
                     {
-                        "start": float(item.start),
-                        "end": float(item.end),
+                        "start": float(item.start) + range_start,
+                        "end": float(item.end) + range_start,
                         "text": item.text.strip(),
-                        "words": words,
+                        "words": [
+                            {
+                                **word,
+                                "start": word["start"] + range_start,
+                                "end": word["end"] + range_start,
+                            }
+                            for word in words
+                        ],
                     }
                 )
                 if index % 20 == 0:
@@ -514,10 +567,14 @@ def create_clips(
         report("Sélection des passages…", 0.76)
         if selection_mode == "Parties successives":
             clips = choose_sequential_clips(
-                transcript_segments, clip_count, minimum, maximum, total_duration
+                transcript_segments, clip_count, minimum, maximum,
+                effective_range_end, range_start,
             )
         else:
-            clips = choose_clips(transcript_segments, clip_count, minimum, maximum)
+            clips = choose_clips(
+                transcript_segments, clip_count, minimum, maximum,
+                range_start, effective_range_end,
+            )
         if not clips:
             raise RuntimeError("Aucun passage assez long n’a été détecté dans la transcription.")
 
@@ -605,9 +662,22 @@ with st.form("clip-form"):
     selection_mode = st.radio(
         "Sélection des passages",
         ["Moments forts (auto)", "Parties successives"],
-        help="Les parties sont prises dans l’ordre depuis le début, jusqu’au nombre choisi, avec des coupures aux pauses ou fins de phrases.",
+        help="Les clips ou parties sont choisis dans la zone temporelle indiquée ci-dessous.",
         horizontal=True,
     )
+    range_col1, range_col2 = st.columns(2)
+    with range_col1:
+        range_start_input = st.text_input(
+            "Début de la zone (MM:SS ou HH:MM:SS)",
+            value="00:00",
+            help="Début de la portion de vidéo dans laquelle chercher les clips.",
+        )
+    with range_col2:
+        range_end_input = st.text_input(
+            "Fin de la zone (facultatif)",
+            placeholder="Fin de la vidéo",
+            help="Laisse vide pour aller jusqu’à la fin de la vidéo.",
+        )
     col1, col2 = st.columns(2)
     with col1:
         count_label = "Nombre de parties" if selection_mode == "Parties successives" else "Nombre de clips"
@@ -642,39 +712,51 @@ if submitted:
     elif minimum >= maximum:
         st.error("La durée maximale doit être supérieure à la durée minimale.")
     else:
-        languages = {"Détection automatique": "", "Français": "fr", "English": "en", "Español": "es", "Deutsch": "de"}
         try:
-            progress_bar = st.progress(0, text="Préparation…")
-            status_box = st.status("Préparation du traitement…", expanded=False)
-
-            def update_progress(message: str, fraction: float) -> None:
-                status_box.update(label=message, state="running")
-                progress_bar.progress(fraction, text=message)
-
-            output_size = (720, 1280) if quality_choice == "Rapide · 720p" else (1080, 1920)
-            with status_box:
-                archive, clips = create_clips(
-                    url=url,
-                    clip_count=clip_count,
-                    minimum=minimum,
-                    maximum=maximum,
-                    model_size=model_size,
-                    language=languages[language_choice],
-                    layout=layout,
-                    selection_mode=selection_mode,
-                    title_override=title_override,
-                    output_size=output_size,
-                    uploaded_video_name=uploaded_file.name if uploaded_file else None,
-                    uploaded_video=uploaded_file if uploaded_file else None,
-                    progress_callback=update_progress,
-                )
-                status_box.update(label="Clips prêts au téléchargement", state="complete")
-                progress_bar.progress(1.0, text="Terminé")
-            st.session_state["clip_archive"] = archive
-            st.session_state["clip_results"] = clips
-        except RuntimeError as error:
-            status_box.update(label="Le traitement a échoué", state="error")
+            range_start = parse_timecode(range_start_input, "Début de la zone")
+            range_end = parse_timecode(range_end_input, "Fin de la zone", allow_empty=True)
+            if range_start is None:
+                raise ValueError("Indique le début de la zone.")
+            if range_end is not None and range_end <= range_start:
+                raise ValueError("La fin de la zone doit être après son début.")
+        except ValueError as error:
             st.error(str(error))
+        else:
+            languages = {"Détection automatique": "", "Français": "fr", "English": "en", "Español": "es", "Deutsch": "de"}
+            try:
+                progress_bar = st.progress(0, text="Préparation…")
+                status_box = st.status("Préparation du traitement…", expanded=False)
+
+                def update_progress(message: str, fraction: float) -> None:
+                    status_box.update(label=message, state="running")
+                    progress_bar.progress(fraction, text=message)
+
+                output_size = (720, 1280) if quality_choice == "Rapide · 720p" else (1080, 1920)
+                with status_box:
+                    archive, clips = create_clips(
+                        url=url,
+                        clip_count=clip_count,
+                        minimum=minimum,
+                        maximum=maximum,
+                        model_size=model_size,
+                        language=languages[language_choice],
+                        layout=layout,
+                        selection_mode=selection_mode,
+                        title_override=title_override,
+                        output_size=output_size,
+                        range_start=range_start,
+                        range_end=range_end,
+                        uploaded_video_name=uploaded_file.name if uploaded_file else None,
+                        uploaded_video=uploaded_file if uploaded_file else None,
+                        progress_callback=update_progress,
+                    )
+                    status_box.update(label="Clips prêts au téléchargement", state="complete")
+                    progress_bar.progress(1.0, text="Terminé")
+                st.session_state["clip_archive"] = archive
+                st.session_state["clip_results"] = clips
+            except RuntimeError as error:
+                status_box.update(label="Le traitement a échoué", state="error")
+                st.error(str(error))
 
 if "clip_archive" in st.session_state:
     st.success(f"{len(st.session_state['clip_results'])} clip(s) MP4 vertical(aux) prêt(s) à publier, avec sous-titres dynamiques incrustés.")
