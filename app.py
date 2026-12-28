@@ -611,7 +611,7 @@ with st.form("clip-form"):
     col1, col2 = st.columns(2)
     with col1:
         count_label = "Nombre de parties" if selection_mode == "Parties successives" else "Nombre de clips"
-        clip_count = st.slider(count_label, min_value=1, max_value=8, value=1)
+        clip_count = st.slider(count_label, min_value=1, max_value=15, value=1)
         minimum = st.slider("Durée minimale (secondes)", min_value=10, max_value=60, value=50)
     with col2:
         maximum = st.slider("Durée maximale (secondes)", min_value=20, max_value=120, value=120)
