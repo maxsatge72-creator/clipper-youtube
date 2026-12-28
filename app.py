@@ -19,6 +19,7 @@ st.set_page_config(page_title="YouTube AutoClip", page_icon="🎬", layout="cent
 st.title("🎬 YouTube AutoClip")
 st.write("Importe une vidéo depuis ton téléphone ou colle un lien YouTube. L’outil transcrit la vidéo, sélectionne des passages et crée des clips verticaux.")
 st.caption("Utilise uniquement des vidéos que tu as le droit de télécharger et de découper. Le choix des passages est automatique : vérifie les clips avant de les publier.")
+st.info("Garde cette page ouverte pendant la création : le traitement peut être interrompu si tu quittes l’application.")
 
 
 @st.cache_resource(show_spinner=False)
@@ -32,16 +33,61 @@ def valid_youtube_url(value: str) -> bool:
 
 
 def choose_clips(segments: list[dict], count: int, minimum: int, maximum: int) -> list[dict]:
+    words: list[dict] = []
+    for segment in segments:
+        segment_words = segment.get("words", [])
+        if segment_words:
+            words.extend(segment_words)
+        else:
+            fallback_words = re.findall(r"[^\s]+", segment["text"])
+            if not fallback_words:
+                continue
+            duration = max(0.1, segment["end"] - segment["start"])
+            for index, text in enumerate(fallback_words):
+                words.append(
+                    {
+                        "start": segment["start"] + duration * index / len(fallback_words),
+                        "end": segment["start"] + duration * (index + 1) / len(fallback_words),
+                        "text": text,
+                    }
+                )
+
+    if not words:
+        return []
+
+    units: list[dict] = []
+    current: list[dict] = []
+    for index, word in enumerate(words):
+        current.append(word)
+        gap = words[index + 1]["start"] - word["end"] if index + 1 < len(words) else 0
+        if re.search(r"[.!?…][\"'’)]?$", word["text"].strip()) or gap >= 0.55:
+            units.append(
+                {
+                    "start": current[0]["start"],
+                    "end": current[-1]["end"],
+                    "text": " ".join(item["text"].strip() for item in current),
+                }
+            )
+            current = []
+    if current:
+        units.append(
+            {
+                "start": current[0]["start"],
+                "end": current[-1]["end"],
+                "text": " ".join(item["text"].strip() for item in current),
+            }
+        )
+
     candidates: list[dict] = []
-    for first in range(len(segments)):
-        start = segments[first]["start"]
+    for first in range(len(units)):
+        start = max(0, units[first]["start"] - 0.15)
         text_parts: list[str] = []
-        for last in range(first, len(segments)):
-            end = segments[last]["end"]
+        for last in range(first, len(units)):
+            end = units[last]["end"] + 0.25
             duration = end - start
             if duration > maximum:
                 break
-            text_parts.append(segments[last]["text"].strip())
+            text_parts.append(units[last]["text"])
             text = " ".join(part for part in text_parts if part)
             if duration < minimum:
                 continue
@@ -50,9 +96,15 @@ def choose_clips(segments: list[dict], count: int, minimum: int, maximum: int) -
                 continue
             rate = len(words) / max(duration, 1)
             hooks = sum(bool(re.search(pattern, text, re.IGNORECASE)) for pattern in (r"[!?]", r"\b(mais|pourquoi|comment|incroyable|secret|erreur)\b"))
-            ends_sentence = bool(re.search(r"[.!?…][\"'’)]?$", text))
+            ends_sentence = bool(re.search(r"[.!?…][\"'’)]?$", units[last]["text"]))
             target = (minimum + maximum) / 2
-            score = min(rate, 3.5) + min(len(words) / 70, 1) * 0.35 + hooks * 0.12 + (0.1 if ends_sentence else 0) - abs(duration - target) / maximum * 0.25
+            score = (
+                min(rate, 3.5)
+                + min(len(words) / 70, 1) * 0.35
+                + hooks * 0.12
+                + (0.3 if ends_sentence else -0.5)
+                - abs(duration - target) / maximum * 0.25
+            )
             candidates.append({"start": start, "end": end, "text": text, "score": score})
 
     candidates.sort(key=lambda item: item["score"], reverse=True)
@@ -76,20 +128,6 @@ def srt_time(seconds: float) -> str:
     minutes, remainder = divmod(remainder, 60_000)
     secs, millis = divmod(remainder, 1000)
     return f"{hours:02}:{minutes:02}:{secs:02},{millis:03}"
-
-
-def write_srt(segments: list[dict], start: float, end: float, path: Path) -> None:
-    lines: list[str] = []
-    index = 1
-    for segment in segments:
-        clip_start = max(start, segment["start"])
-        clip_end = min(end, segment["end"])
-        text = segment["text"].strip()
-        if clip_end <= clip_start or not text:
-            continue
-        lines.extend((str(index), f"{srt_time(clip_start - start)} --> {srt_time(clip_end - start)}", text, ""))
-        index += 1
-    path.write_text("\n".join(lines), encoding="utf-8")
 
 
 def ass_time(seconds: float) -> str:
@@ -118,9 +156,9 @@ def write_dynamic_ass(
         "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, "
         "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        "Style: Captions,DejaVu Sans,82,&H00FFFFFF,&H0000FFFF,"
+        "Style: Captions,DejaVu Sans,70,&H00FFFFFF,&H0000FFFF,"
         "&H00202020,&H80000000,-1,0,0,0,100,100,0,0,1,5,2,"
-        "2,90,90,210,1\n\n"
+        "2,100,100,390,1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, "
         "Effect, Text\n"
@@ -156,11 +194,11 @@ def write_dynamic_ass(
             word_start = max(0.0, word["start"] - start)
             word_end = max(word_start + 0.05, word["end"] - start)
             duration_centiseconds = max(1, round((word_end - word_start) * 100))
-            text = re.sub(r"[^\w'-]+", "", word["text"], flags=re.UNICODE).strip()
+            text = word["text"].strip()
+            text = text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
             if text:
                 parts.append(
-                    f"{{\\k{duration_centiseconds}\\1c&H00FFFF&}}{text}"
-                    f"{{\\r}}"
+                    f"{{\\kf{duration_centiseconds}}}{text}"
                 )
         if not parts:
             continue
@@ -190,10 +228,14 @@ def create_clips(
             extension = Path(uploaded_video_name or "").suffix.lower()
             if extension not in {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi"}:
                 raise RuntimeError("Format vidéo non pris en charge. Choisis un fichier MP4, MOV, M4V, MKV, WebM ou AVI.")
-            if len(uploaded_video) > 200 * 1024 * 1024:
-                raise RuntimeError("Le fichier dépasse la limite de 200 Mo. Essaie une vidéo plus petite.")
+            uploaded_video.seek(0, 2)
+            uploaded_size = uploaded_video.tell()
+            uploaded_video.seek(0)
+            if uploaded_size > 500 * 1024 * 1024:
+                raise RuntimeError("Le fichier dépasse la limite de 500 Mo. Essaie une vidéo plus petite.")
             video = work / f"source{extension}"
-            video.write_bytes(uploaded_video)
+            with video.open("wb") as destination:
+                shutil.copyfileobj(uploaded_video, destination, length=4 * 1024 * 1024)
         else:
             options = {
                 "format": "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
@@ -269,8 +311,6 @@ def create_clips(
             duration = clip["end"] - clip["start"]
             stem = f"clip_{number:02}_{int(clip['start'])}s"
             output = work / f"{stem}.mp4"
-            srt_path = work / f"{stem}.srt"
-            write_srt(transcript_segments, clip["start"], clip["end"], srt_path)
             ass_path = work / f"{stem}.ass"
             write_dynamic_ass(transcript_segments, clip["start"], clip["end"], ass_path)
             command = [
@@ -290,7 +330,7 @@ def create_clips(
 
         archive = io.BytesIO()
         with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
-            for path in work.glob("clip_*"):
+            for path in work.glob("clip_*.mp4"):
                 bundle.write(path, arcname=path.name)
         return archive.getvalue(), clips
 
@@ -300,12 +340,12 @@ with st.form("clip-form"):
     uploaded_file = None
     url = ""
     if source_mode == "Importer un fichier":
-        uploaded_file = st.file_uploader("Choisir une vidéo depuis les fichiers du téléphone", type=["mp4", "mov", "m4v", "mkv", "webm", "avi"], help="Taille maximale : 200 Mo.")
+        uploaded_file = st.file_uploader("Choisir une vidéo depuis les fichiers du téléphone", type=["mp4", "mov", "m4v", "mkv", "webm", "avi"], help="Taille maximale : 500 Mo.")
     else:
         url = st.text_input("Lien YouTube", placeholder="https://www.youtube.com/watch?v=...")
     col1, col2 = st.columns(2)
     with col1:
-        clip_count = st.slider("Nombre de clips", min_value=1, max_value=8, value=3)
+        clip_count = st.slider("Nombre de clips", min_value=1, max_value=8, value=1)
         minimum = st.slider("Durée minimale (secondes)", min_value=10, max_value=60, value=20)
     with col2:
         maximum = st.slider("Durée maximale (secondes)", min_value=20, max_value=120, value=45)
@@ -327,7 +367,7 @@ if submitted:
                 archive, clips = create_clips(
                     url, clip_count, minimum, maximum, model_size, languages[language_choice],
                     uploaded_file.name if uploaded_file else None,
-                    uploaded_file.getvalue() if uploaded_file else None,
+                    uploaded_file if uploaded_file else None,
                 )
             st.session_state["clip_archive"] = archive
             st.session_state["clip_results"] = clips
