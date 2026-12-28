@@ -92,6 +92,85 @@ def write_srt(segments: list[dict], start: float, end: float, path: Path) -> Non
     path.write_text("\n".join(lines), encoding="utf-8")
 
 
+def ass_time(seconds: float) -> str:
+    milliseconds = max(0, round(seconds * 1000))
+    hours, remainder = divmod(milliseconds, 3_600_000)
+    minutes, remainder = divmod(remainder, 60_000)
+    secs, millis = divmod(remainder, 1000)
+    return f"{hours}:{minutes:02}:{secs:02}.{millis // 10:02}"
+
+
+def write_dynamic_ass(
+    segments: list[dict],
+    start: float,
+    end: float,
+    path: Path,
+) -> None:
+    header = (
+        "[Script Info]\n"
+        "ScriptType: v4.00+\n"
+        "PlayResX: 1080\n"
+        "PlayResY: 1920\n"
+        "WrapStyle: 0\n"
+        "ScaledBorderAndShadow: yes\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+        "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, "
+        "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+        "Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Captions,DejaVu Sans,82,&H00FFFFFF,&H0000FFFF,"
+        "&H00202020,&H80000000,-1,0,0,0,100,100,0,0,1,5,2,"
+        "2,90,90,210,1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, "
+        "Effect, Text\n"
+    )
+    events: list[str] = []
+    words: list[dict] = []
+    for segment in segments:
+        segment_words = segment.get("words", [])
+        if segment_words:
+            words.extend(segment_words)
+            continue
+        fallback_words = re.findall(r"[^\s]+", segment["text"])
+        if not fallback_words:
+            continue
+        duration = max(0.1, segment["end"] - segment["start"])
+        for index, text in enumerate(fallback_words):
+            word_start = segment["start"] + duration * index / len(fallback_words)
+            word_end = segment["start"] + duration * (index + 1) / len(fallback_words)
+            words.append({"start": word_start, "end": word_end, "text": text})
+
+    for index in range(0, len(words), 3):
+        chunk = words[index:index + 3]
+        clip_words = [
+            word for word in chunk
+            if word["end"] > start and word["start"] < end
+        ]
+        if not clip_words:
+            continue
+        chunk_start = max(start, clip_words[0]["start"])
+        chunk_end = min(end, clip_words[-1]["end"])
+        parts: list[str] = []
+        for word in clip_words:
+            word_start = max(0.0, word["start"] - start)
+            word_end = max(word_start + 0.05, word["end"] - start)
+            duration_centiseconds = max(1, round((word_end - word_start) * 100))
+            text = re.sub(r"[^\w'-]+", "", word["text"], flags=re.UNICODE).strip()
+            if text:
+                parts.append(
+                    f"{{\\k{duration_centiseconds}\\1c&H00FFFF&}}{text}"
+                    f"{{\\r}}"
+                )
+        if not parts:
+            continue
+        events.append(
+            f"Dialogue: 0,{ass_time(chunk_start - start)},"
+            f"{ass_time(chunk_end - start)},Captions,,0,0,0,,{' '.join(parts)}"
+        )
+    path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
+
+
 def create_clips(
     url: str,
     clip_count: int,
@@ -151,12 +230,34 @@ def create_clips(
 
         try:
             model = load_model(model_size)
-            transcript, _ = model.transcribe(audio_samples, language=language or None, vad_filter=True, beam_size=5)
-            transcript_segments = [
-                {"start": float(item.start), "end": float(item.end), "text": item.text.strip()}
-                for item in transcript
-                if item.end > item.start and item.text.strip()
-            ]
+            transcript, _ = model.transcribe(
+                audio_samples,
+                language=language or None,
+                vad_filter=True,
+                beam_size=5,
+                word_timestamps=True,
+            )
+            transcript_segments = []
+            for item in transcript:
+                if item.end <= item.start or not item.text.strip():
+                    continue
+                words = [
+                    {
+                        "start": float(word.start),
+                        "end": float(word.end),
+                        "text": word.word,
+                    }
+                    for word in (item.words or [])
+                    if word.end > word.start and word.word.strip()
+                ]
+                transcript_segments.append(
+                    {
+                        "start": float(item.start),
+                        "end": float(item.end),
+                        "text": item.text.strip(),
+                        "words": words,
+                    }
+                )
         except (RuntimeError, OSError, ValueError) as error:
             raise RuntimeError(f"Transcription impossible : {error}") from error
 
@@ -168,18 +269,24 @@ def create_clips(
             duration = clip["end"] - clip["start"]
             stem = f"clip_{number:02}_{int(clip['start'])}s"
             output = work / f"{stem}.mp4"
+            srt_path = work / f"{stem}.srt"
+            write_srt(transcript_segments, clip["start"], clip["end"], srt_path)
+            ass_path = work / f"{stem}.ass"
+            write_dynamic_ass(transcript_segments, clip["start"], clip["end"], ass_path)
             command = [
                 "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
                 "-ss", f"{clip['start']:.3f}", "-i", str(video), "-t", f"{duration:.3f}",
-                "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920",
+                "-vf",
+                f"scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
+                f"ass='{ass_path.as_posix()}'",
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
                 "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(output),
             ]
             result = subprocess.run(command, capture_output=True, text=True)
             if result.returncode:
                 raise RuntimeError(f"FFmpeg n’a pas pu créer {output.name} : {result.stderr.strip()}")
-            write_srt(transcript_segments, clip["start"], clip["end"], work / f"{stem}.srt")
             clip["filename"] = output.name
+            clip["bytes"] = output.read_bytes()
 
         archive = io.BytesIO()
         with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
@@ -228,8 +335,15 @@ if submitted:
             st.error(str(error))
 
 if "clip_archive" in st.session_state:
-    st.success(f"{len(st.session_state['clip_results'])} clip(s) prêt(s). Les fichiers .srt de sous-titres sont inclus dans le ZIP.")
+    st.success(f"{len(st.session_state['clip_results'])} clip(s) MP4 vertical(aux) prêt(s) à publier, avec sous-titres dynamiques incrustés.")
     st.download_button("Télécharger tous les clips (.zip)", st.session_state["clip_archive"], "clips-youtube.zip", "application/zip", type="primary")
     for index, clip in enumerate(st.session_state["clip_results"], start=1):
         st.write(f"**Clip {index} — {srt_time(clip['start'])[:-4]} à {srt_time(clip['end'])[:-4]}**")
         st.caption(clip["text"])
+        st.download_button(
+            f"Télécharger le clip {index} (.mp4)",
+            data=clip["bytes"],
+            file_name=clip["filename"],
+            mime="video/mp4",
+            key=f"download_clip_{index}",
+        )
