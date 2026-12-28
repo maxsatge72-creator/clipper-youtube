@@ -44,24 +44,22 @@ def choose_clips(segments: list[dict], count: int, minimum: int, maximum: int) -
             text = " ".join(part for part in text_parts if part)
             if duration < minimum:
                 continue
-            if last < len(segments) - 1 and not re.search(r"[.!?…][\"'’)]?$", text):
-                continue
             words = re.findall(r"\b[\w'-]+\b", text, flags=re.UNICODE)
             if not words:
                 continue
             rate = len(words) / max(duration, 1)
             hooks = sum(bool(re.search(pattern, text, re.IGNORECASE)) for pattern in (r"[!?]", r"\b(mais|pourquoi|comment|incroyable|secret|erreur)\b"))
+            ends_sentence = bool(re.search(r"[.!?…][\"'’)]?$", text))
             target = (minimum + maximum) / 2
-            score = min(rate, 3.5) + min(len(words) / 70, 1) * 0.35 + hooks * 0.12 - abs(duration - target) / maximum * 0.25
+            score = min(rate, 3.5) + min(len(words) / 70, 1) * 0.35 + hooks * 0.12 + (0.1 if ends_sentence else 0) - abs(duration - target) / maximum * 0.25
             candidates.append({"start": start, "end": end, "text": text, "score": score})
 
     candidates.sort(key=lambda item: item["score"], reverse=True)
     selected: list[dict] = []
     for candidate in candidates:
         overlaps = any(
-            max(candidate["start"], clip["start"]) < min(candidate["end"], clip["end"]) * 0 + min(candidate["end"], clip["end"])
-            and (min(candidate["end"], clip["end"]) - max(candidate["start"], clip["start"]))
-            / max(1, min(candidate["end"] - candidate["start"], clip["end"] - clip["start"])) > 0.25
+            (overlap := min(candidate["end"], clip["end"]) - max(candidate["start"], clip["start"])) > 0
+            and overlap / max(1, min(candidate["end"] - candidate["start"], clip["end"] - clip["start"])) > 0.25
             for clip in selected
         )
         if not overlaps:
@@ -111,7 +109,7 @@ def create_clips(url: str, clip_count: int, minimum: int, maximum: int, model_si
         try:
             with yt_dlp.YoutubeDL(options) as downloader:
                 downloader.download([url])
-        except Exception as error:
+        except yt_dlp.utils.DownloadError as error:
             raise RuntimeError(f"Téléchargement impossible : {error}") from error
 
         videos = [path for path in work.glob("source.*") if path.suffix not in {".part", ".ytdl"}]
@@ -128,7 +126,7 @@ def create_clips(url: str, clip_count: int, minimum: int, maximum: int, model_si
                 for item in transcript
                 if item.end > item.start and item.text.strip()
             ]
-        except Exception as error:
+        except (RuntimeError, OSError, ValueError) as error:
             raise RuntimeError(f"Transcription impossible : {error}") from error
 
         clips = choose_clips(transcript_segments, clip_count, minimum, maximum)
