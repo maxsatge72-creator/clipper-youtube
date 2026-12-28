@@ -164,7 +164,7 @@ def write_dynamic_ass(
         "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, "
         "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        f"Style: Captions,DejaVu Sans,{font_size},&H00FFFFFF,&H0000FFFF,"
+        f"Style: Captions,DejaVu Sans,{font_size},&H0000FFFF,&H00FFFFFF,"
         "&H00202020,&H80000000,-1,0,0,0,100,100,0,0,1,5,2,"
         f"2,100,100,{margin_v},1\n\n"
         "[Events]\n"
@@ -208,10 +208,13 @@ def write_dynamic_ass(
             if event_end <= event_start:
                 continue
 
-            parts = [previous["caption"] for previous in visible_words[:word_index]]
+            parts = [
+                f"{{\\1c&H00FFFFFF&}}{previous['caption']}{{\\r}}"
+                for previous in visible_words[:word_index]
+            ]
             duration_centiseconds = max(1, round((word["end"] - word["start"]) * 100))
             animation = (
-                f"\\kf{duration_centiseconds}\\1c&H0000FFFF&"
+                f"\\kf{duration_centiseconds}"
                 "\\fscx72\\fscy72\\alpha&HFF&"
                 "\\t(0,110,\\alpha&H00&\\fscx112\\fscy112)"
                 "\\t(110,190,\\fscx100\\fscy100)"
