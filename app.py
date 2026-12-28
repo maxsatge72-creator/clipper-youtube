@@ -165,7 +165,7 @@ def write_dynamic_ass(
         "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding\n"
         f"Style: Captions,DejaVu Sans,{font_size},&H0000FFFF,&H00FFFFFF,"
-        "&H00202020,&H80000000,-1,0,0,0,100,100,0,0,1,5,2,"
+        "&H00101010,&H80000000,-1,0,0,0,100,100,0,0,1,6,2,"
         f"2,100,100,{margin_v},1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, "
@@ -364,7 +364,7 @@ def create_clips(
                     f"crop={width // 4}:{height // 4},boxblur=5:2,scale={width}:{height}[bg];"
                     f"[land]fps=30,scale={width}:{int(height * 0.615)}:force_original_aspect_ratio=decrease[fg];"
                     "[bg][fg]overlay=(W-w)/2:(H-h)/2,"
-                    f"drawbox=y={int(height * 0.72)}:h={height - int(height * 0.72)}:color=black@0.68:t=fill,"
+                    f"drawbox=y={int(height * 0.72)}:h={height - int(height * 0.72)}:color=black@0.28:t=fill,"
                     f"ass='{ass_path.as_posix()}'[outv]"
                 )
                 command.extend(["-filter_complex", filter_graph, "-map", "[outv]", "-map", "0:a?"])
@@ -407,9 +407,9 @@ with st.form("clip-form"):
     col1, col2 = st.columns(2)
     with col1:
         clip_count = st.slider("Nombre de clips", min_value=1, max_value=8, value=1)
-        minimum = st.slider("Durée minimale (secondes)", min_value=10, max_value=60, value=20)
+        minimum = st.slider("Durée minimale (secondes)", min_value=10, max_value=60, value=50)
     with col2:
-        maximum = st.slider("Durée maximale (secondes)", min_value=20, max_value=120, value=45)
+        maximum = st.slider("Durée maximale (secondes)", min_value=20, max_value=120, value=120)
         model_size = st.selectbox("Qualité de transcription", ["tiny", "base"], index=0)
         quality_choice = st.selectbox(
             "Qualité vidéo",
