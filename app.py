@@ -1,0 +1,194 @@
+from __future__ import annotations
+
+import io
+import re
+import shutil
+import subprocess
+import tempfile
+import zipfile
+from pathlib import Path
+from urllib.parse import urlparse
+
+import streamlit as st
+import yt_dlp
+from faster_whisper import WhisperModel
+
+
+st.set_page_config(page_title="YouTube AutoClip", page_icon="🎬", layout="centered")
+st.title("🎬 YouTube AutoClip")
+st.write("Colle un lien YouTube : l’outil transcrit la vidéo, sélectionne des passages et crée des clips verticaux.")
+st.caption("Utilise uniquement des vidéos que tu as le droit de télécharger et de découper. Le choix des passages est automatique et basé sur la transcription : vérifie les clips avant de les publier.")
+
+
+@st.cache_resource(show_spinner=False)
+def load_model(model_size: str) -> WhisperModel:
+    return WhisperModel(model_size, device="cpu", compute_type="int8")
+
+
+def valid_youtube_url(value: str) -> bool:
+    host = (urlparse(value).hostname or "").lower()
+    return host in {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be", "www.youtu.be"}
+
+
+def choose_clips(segments: list[dict], count: int, minimum: int, maximum: int) -> list[dict]:
+    candidates: list[dict] = []
+    for first in range(len(segments)):
+        start = segments[first]["start"]
+        text_parts: list[str] = []
+        for last in range(first, len(segments)):
+            end = segments[last]["end"]
+            duration = end - start
+            if duration > maximum:
+                break
+            text_parts.append(segments[last]["text"].strip())
+            text = " ".join(part for part in text_parts if part)
+            if duration < minimum:
+                continue
+            if last < len(segments) - 1 and not re.search(r"[.!?…][\"'’)]?$", text):
+                continue
+            words = re.findall(r"\b[\w'-]+\b", text, flags=re.UNICODE)
+            if not words:
+                continue
+            rate = len(words) / max(duration, 1)
+            hooks = sum(bool(re.search(pattern, text, re.IGNORECASE)) for pattern in (r"[!?]", r"\b(mais|pourquoi|comment|incroyable|secret|erreur)\b"))
+            target = (minimum + maximum) / 2
+            score = min(rate, 3.5) + min(len(words) / 70, 1) * 0.35 + hooks * 0.12 - abs(duration - target) / maximum * 0.25
+            candidates.append({"start": start, "end": end, "text": text, "score": score})
+
+    candidates.sort(key=lambda item: item["score"], reverse=True)
+    selected: list[dict] = []
+    for candidate in candidates:
+        overlaps = any(
+            max(candidate["start"], clip["start"]) < min(candidate["end"], clip["end"]) * 0 + min(candidate["end"], clip["end"])
+            and (min(candidate["end"], clip["end"]) - max(candidate["start"], clip["start"]))
+            / max(1, min(candidate["end"] - candidate["start"], clip["end"] - clip["start"])) > 0.25
+            for clip in selected
+        )
+        if not overlaps:
+            selected.append(candidate)
+            if len(selected) == count:
+                break
+    return sorted(selected, key=lambda item: item["start"])
+
+
+def srt_time(seconds: float) -> str:
+    milliseconds = max(0, round(seconds * 1000))
+    hours, remainder = divmod(milliseconds, 3_600_000)
+    minutes, remainder = divmod(remainder, 60_000)
+    secs, millis = divmod(remainder, 1000)
+    return f"{hours:02}:{minutes:02}:{secs:02},{millis:03}"
+
+
+def write_srt(segments: list[dict], start: float, end: float, path: Path) -> None:
+    lines: list[str] = []
+    index = 1
+    for segment in segments:
+        clip_start = max(start, segment["start"])
+        clip_end = min(end, segment["end"])
+        text = segment["text"].strip()
+        if clip_end <= clip_start or not text:
+            continue
+        lines.extend((str(index), f"{srt_time(clip_start - start)} --> {srt_time(clip_end - start)}", text, ""))
+        index += 1
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def create_clips(url: str, clip_count: int, minimum: int, maximum: int, model_size: str, language: str) -> tuple[bytes, list[dict]]:
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("FFmpeg n’est pas installé ou absent du PATH. Installe FFmpeg puis relance l’application.")
+
+    with tempfile.TemporaryDirectory(prefix="youtube-autoclip-") as temp_dir:
+        work = Path(temp_dir)
+        options = {
+            "format": "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+            "outtmpl": str(work / "source.%(ext)s"),
+            "merge_output_format": "mp4",
+            "noplaylist": True,
+            "max_filesize": 1_000_000_000,
+            "quiet": True,
+            "no_warnings": True,
+        }
+        try:
+            with yt_dlp.YoutubeDL(options) as downloader:
+                downloader.download([url])
+        except Exception as error:
+            raise RuntimeError(f"Téléchargement impossible : {error}") from error
+
+        videos = [path for path in work.glob("source.*") if path.suffix not in {".part", ".ytdl"}]
+        if not videos:
+            raise RuntimeError("Aucun fichier vidéo n’a été créé.")
+        video = max(videos, key=lambda path: path.stat().st_size)
+
+        try:
+            model = load_model(model_size)
+            detected_language = language or None
+            transcript, _ = model.transcribe(str(video), language=detected_language, vad_filter=True, beam_size=5)
+            transcript_segments = [
+                {"start": float(item.start), "end": float(item.end), "text": item.text.strip()}
+                for item in transcript
+                if item.end > item.start and item.text.strip()
+            ]
+        except Exception as error:
+            raise RuntimeError(f"Transcription impossible : {error}") from error
+
+        clips = choose_clips(transcript_segments, clip_count, minimum, maximum)
+        if not clips:
+            raise RuntimeError("Aucun passage assez long n’a été détecté dans la transcription.")
+
+        for number, clip in enumerate(clips, start=1):
+            duration = clip["end"] - clip["start"]
+            stem = f"clip_{number:02}_{int(clip['start'])}s"
+            output = work / f"{stem}.mp4"
+            command = [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                "-ss", f"{clip['start']:.3f}", "-i", str(video), "-t", f"{duration:.3f}",
+                "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(output),
+            ]
+            result = subprocess.run(command, capture_output=True, text=True)
+            if result.returncode:
+                raise RuntimeError(f"FFmpeg n’a pas pu créer {output.name} : {result.stderr.strip()}")
+            write_srt(transcript_segments, clip["start"], clip["end"], work / f"{stem}.srt")
+            clip["filename"] = output.name
+
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+            for path in work.glob("clip_*"):
+                bundle.write(path, arcname=path.name)
+        return archive.getvalue(), clips
+
+
+with st.form("clip-form"):
+    url = st.text_input("Lien YouTube", placeholder="https://www.youtube.com/watch?v=...")
+    col1, col2 = st.columns(2)
+    with col1:
+        clip_count = st.slider("Nombre de clips", min_value=1, max_value=8, value=3)
+        minimum = st.slider("Durée minimale (secondes)", min_value=10, max_value=60, value=20)
+    with col2:
+        maximum = st.slider("Durée maximale (secondes)", min_value=20, max_value=120, value=45)
+        model_size = st.selectbox("Qualité de transcription", ["tiny", "base", "small"], index=1)
+    language_choice = st.selectbox("Langue de la vidéo", ["Détection automatique", "Français", "English", "Español", "Deutsch"])
+    submitted = st.form_submit_button("Créer mes clips", type="primary")
+
+if submitted:
+    if not valid_youtube_url(url):
+        st.error("Entre une URL valide de youtube.com ou youtu.be.")
+    elif minimum >= maximum:
+        st.error("La durée maximale doit être supérieure à la durée minimale.")
+    else:
+        languages = {"Détection automatique": "", "Français": "fr", "English": "en", "Español": "es", "Deutsch": "de"}
+        try:
+            with st.spinner("Téléchargement, transcription et création des clips… La première transcription peut prendre du temps."):
+                archive, clips = create_clips(url, clip_count, minimum, maximum, model_size, languages[language_choice])
+            st.session_state["clip_archive"] = archive
+            st.session_state["clip_results"] = clips
+        except RuntimeError as error:
+            st.error(str(error))
+
+if "clip_archive" in st.session_state:
+    st.success(f"{len(st.session_state['clip_results'])} clip(s) prêt(s). Les fichiers .srt de sous-titres sont inclus dans le ZIP.")
+    st.download_button("Télécharger tous les clips (.zip)", st.session_state["clip_archive"], "clips-youtube.zip", "application/zip", type="primary")
+    for index, clip in enumerate(st.session_state["clip_results"], start=1):
+        st.write(f"**Clip {index} — {srt_time(clip['start'])[:-4]} à {srt_time(clip['end'])[:-4]}**")
+        st.caption(clip["text"])
