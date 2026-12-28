@@ -16,8 +16,8 @@ from faster_whisper import WhisperModel
 
 st.set_page_config(page_title="YouTube AutoClip", page_icon="🎬", layout="centered")
 st.title("🎬 YouTube AutoClip")
-st.write("Colle un lien YouTube : l’outil transcrit la vidéo, sélectionne des passages et crée des clips verticaux.")
-st.caption("Utilise uniquement des vidéos que tu as le droit de télécharger et de découper. Le choix des passages est automatique et basé sur la transcription : vérifie les clips avant de les publier.")
+st.write("Importe une vidéo depuis ton téléphone ou colle un lien YouTube. L’outil transcrit la vidéo, sélectionne des passages et crée des clips verticaux.")
+st.caption("Utilise uniquement des vidéos que tu as le droit de télécharger et de découper. Le choix des passages est automatique : vérifie les clips avant de les publier.")
 
 
 @st.cache_resource(show_spinner=False)
@@ -91,36 +91,53 @@ def write_srt(segments: list[dict], start: float, end: float, path: Path) -> Non
     path.write_text("\n".join(lines), encoding="utf-8")
 
 
-def create_clips(url: str, clip_count: int, minimum: int, maximum: int, model_size: str, language: str) -> tuple[bytes, list[dict]]:
+def create_clips(
+    url: str,
+    clip_count: int,
+    minimum: int,
+    maximum: int,
+    model_size: str,
+    language: str,
+    uploaded_video_name: str | None = None,
+    uploaded_video: bytes | None = None,
+) -> tuple[bytes, list[dict]]:
     if not shutil.which("ffmpeg"):
-        raise RuntimeError("FFmpeg n’est pas installé ou absent du PATH. Installe FFmpeg puis relance l’application.")
+        raise RuntimeError("FFmpeg n’est pas installé ou absent du PATH.")
 
     with tempfile.TemporaryDirectory(prefix="youtube-autoclip-") as temp_dir:
         work = Path(temp_dir)
-        options = {
-            "format": "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
-            "outtmpl": str(work / "source.%(ext)s"),
-            "merge_output_format": "mp4",
-            "noplaylist": True,
-            "max_filesize": 1_000_000_000,
-            "quiet": True,
-            "no_warnings": True,
-        }
-        try:
-            with yt_dlp.YoutubeDL(options) as downloader:
-                downloader.download([url])
-        except yt_dlp.utils.DownloadError as error:
-            raise RuntimeError(f"Téléchargement impossible : {error}") from error
+        if uploaded_video is not None:
+            extension = Path(uploaded_video_name or "").suffix.lower()
+            if extension not in {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi"}:
+                raise RuntimeError("Format vidéo non pris en charge. Choisis un fichier MP4, MOV, M4V, MKV, WebM ou AVI.")
+            if len(uploaded_video) > 200 * 1024 * 1024:
+                raise RuntimeError("Le fichier dépasse la limite de 200 Mo. Essaie une vidéo plus petite.")
+            video = work / f"source{extension}"
+            video.write_bytes(uploaded_video)
+        else:
+            options = {
+                "format": "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+                "outtmpl": str(work / "source.%(ext)s"),
+                "merge_output_format": "mp4",
+                "noplaylist": True,
+                "max_filesize": 1_000_000_000,
+                "quiet": True,
+                "no_warnings": True,
+            }
+            try:
+                with yt_dlp.YoutubeDL(options) as downloader:
+                    downloader.download([url])
+            except yt_dlp.utils.DownloadError as error:
+                raise RuntimeError(f"Téléchargement impossible : {error}") from error
 
-        videos = [path for path in work.glob("source.*") if path.suffix not in {".part", ".ytdl"}]
-        if not videos:
-            raise RuntimeError("Aucun fichier vidéo n’a été créé.")
-        video = max(videos, key=lambda path: path.stat().st_size)
+            videos = [path for path in work.glob("source.*") if path.suffix not in {".part", ".ytdl"}]
+            if not videos:
+                raise RuntimeError("Aucun fichier vidéo n’a été créé.")
+            video = max(videos, key=lambda path: path.stat().st_size)
 
         try:
             model = load_model(model_size)
-            detected_language = language or None
-            transcript, _ = model.transcribe(str(video), language=detected_language, vad_filter=True, beam_size=5)
+            transcript, _ = model.transcribe(str(video), language=language or None, vad_filter=True, beam_size=5)
             transcript_segments = [
                 {"start": float(item.start), "end": float(item.end), "text": item.text.strip()}
                 for item in transcript
@@ -158,7 +175,13 @@ def create_clips(url: str, clip_count: int, minimum: int, maximum: int, model_si
 
 
 with st.form("clip-form"):
-    url = st.text_input("Lien YouTube", placeholder="https://www.youtube.com/watch?v=...")
+    source_mode = st.radio("Source vidéo", ["Importer un fichier", "Lien YouTube"], horizontal=True)
+    uploaded_file = None
+    url = ""
+    if source_mode == "Importer un fichier":
+        uploaded_file = st.file_uploader("Choisir une vidéo depuis les fichiers du téléphone", type=["mp4", "mov", "m4v", "mkv", "webm", "avi"], help="Taille maximale : 200 Mo.")
+    else:
+        url = st.text_input("Lien YouTube", placeholder="https://www.youtube.com/watch?v=...")
     col1, col2 = st.columns(2)
     with col1:
         clip_count = st.slider("Nombre de clips", min_value=1, max_value=8, value=3)
@@ -170,15 +193,21 @@ with st.form("clip-form"):
     submitted = st.form_submit_button("Créer mes clips", type="primary")
 
 if submitted:
-    if not valid_youtube_url(url):
+    if source_mode == "Lien YouTube" and not valid_youtube_url(url):
         st.error("Entre une URL valide de youtube.com ou youtu.be.")
+    elif source_mode == "Importer un fichier" and uploaded_file is None:
+        st.error("Choisis d’abord une vidéo dans tes fichiers.")
     elif minimum >= maximum:
         st.error("La durée maximale doit être supérieure à la durée minimale.")
     else:
         languages = {"Détection automatique": "", "Français": "fr", "English": "en", "Español": "es", "Deutsch": "de"}
         try:
-            with st.spinner("Téléchargement, transcription et création des clips… La première transcription peut prendre du temps."):
-                archive, clips = create_clips(url, clip_count, minimum, maximum, model_size, languages[language_choice])
+            with st.spinner("Transcription et création des clips… La première transcription peut prendre du temps."):
+                archive, clips = create_clips(
+                    url, clip_count, minimum, maximum, model_size, languages[language_choice],
+                    uploaded_file.name if uploaded_file else None,
+                    uploaded_file.getvalue() if uploaded_file else None,
+                )
             st.session_state["clip_archive"] = archive
             st.session_state["clip_results"] = clips
         except RuntimeError as error:
