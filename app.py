@@ -212,7 +212,13 @@ def make_clip_title(text: str, custom_title: str) -> str:
     return title or "Le moment à retenir"
 
 
-def write_title_card(text: str, path: Path, width: int, height: int) -> None:
+def write_title_card(
+    text: str,
+    path: Path,
+    width: int,
+    height: int,
+    subtitle: str = "",
+) -> None:
     image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(image)
     font_size = max(28, round(width * 0.058))
@@ -222,33 +228,54 @@ def write_title_card(text: str, path: Path, width: int, height: int) -> None:
     padding_y = round(height * 0.018)
     card_width = round(width * 0.9)
     max_text_width = card_width - 2 * padding_x
-    lines: list[str] = []
+    title_lines: list[str] = []
     current = ""
     for word in text.split():
         candidate = f"{current} {word}".strip()
         if current and draw.textbbox((0, 0), candidate, font=font)[2] > max_text_width:
-            lines.append(current)
+            title_lines.append(current)
             current = word
         else:
             current = candidate
     if current:
-        lines.append(current)
-    if len(lines) > 2:
-        lines = lines[:2]
-        lines[1] = lines[1].rstrip(".,;:") + "…"
-    while lines and draw.textbbox((0, 0), lines[-1], font=font)[2] > max_text_width:
-        lines[-1] = lines[-1][:-2].rstrip() + "…"
-    line_height = round(font_size * 1.2)
-    card_height = line_height * len(lines) + 2 * padding_y
+        title_lines.append(current)
+    if len(title_lines) > 2:
+        title_lines = title_lines[:2]
+        title_lines[1] = title_lines[1].rstrip(".,;:") + "…"
+    while title_lines and draw.textbbox((0, 0), title_lines[-1], font=font)[2] > max_text_width:
+        title_lines[-1] = title_lines[-1][:-2].rstrip() + "…"
+    subtitle_font = ImageFont.truetype(font_path, max(22, round(font_size * 0.62)))
+    subtitle_lines: list[str] = []
+    if subtitle:
+        current = ""
+        for word in subtitle.split():
+            candidate = f"{current} {word}".strip()
+            if current and draw.textbbox((0, 0), candidate, font=subtitle_font)[2] > max_text_width:
+                subtitle_lines.append(current)
+                current = word
+            else:
+                current = candidate
+        if current:
+            subtitle_lines.append(current)
+        subtitle_lines = subtitle_lines[:1]
+    title_line_height = round(font_size * 1.2)
+    subtitle_line_height = round(font_size * 0.82)
+    subtitle_gap = round(font_size * 0.12) if subtitle_lines else 0
+    card_height = (
+        title_line_height * len(title_lines)
+        + subtitle_gap
+        + subtitle_line_height * len(subtitle_lines)
+        + 2 * padding_y
+    )
     card_x = (width - card_width) // 2
-    card_y = round(height * 0.035)
+    card_y = round(height * 0.02)
     draw.rounded_rectangle(
         (card_x, card_y, card_x + card_width, card_y + card_height),
         radius=round(font_size * 0.35),
         fill=(255, 255, 255, 245),
     )
     text_y = card_y + padding_y
-    for line in lines:
+    for line in title_lines:
         bounds = draw.textbbox((0, 0), line, font=font)
         line_width = bounds[2] - bounds[0]
         draw.text(
@@ -257,7 +284,18 @@ def write_title_card(text: str, path: Path, width: int, height: int) -> None:
             font=font,
             fill=(15, 15, 15, 255),
         )
-        text_y += line_height
+        text_y += title_line_height
+    text_y += subtitle_gap
+    for line in subtitle_lines:
+        bounds = draw.textbbox((0, 0), line, font=subtitle_font)
+        line_width = bounds[2] - bounds[0]
+        draw.text(
+            ((width - line_width) // 2, text_y - bounds[1]),
+            line,
+            font=subtitle_font,
+            fill=(15, 15, 15, 255),
+        )
+        text_y += subtitle_line_height
     image.save(path)
 
 
@@ -496,10 +534,17 @@ def create_clips(
             output = work / f"{stem}.mp4"
             ass_path = work / f"{stem}.ass"
             title_path = work / f"{stem}_title.png"
-            title = make_clip_title(clip["text"], title_override)
             if selection_mode == "Parties successives":
-                title = f"{title} · Partie {number}/{len(clips)}"
-            write_title_card(title, title_path, width, height)
+                series_title = make_clip_title(
+                    " ".join(item["text"] for item in clips),
+                    title_override,
+                )
+                title = series_title
+                title_subtitle = f"Partie {number}/{len(clips)}"
+            else:
+                title = make_clip_title(clip["text"], title_override)
+                title_subtitle = ""
+            write_title_card(title, title_path, width, height, title_subtitle)
             write_dynamic_ass(
                 transcript_segments, clip["start"], clip["end"], ass_path,
                 layout,
