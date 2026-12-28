@@ -324,10 +324,10 @@ def write_dynamic_ass(
 ) -> None:
     if layout == "Paysage conservé + texte en bas":
         font_size = 78
-        margin_v = 235
+        margin_v = 315
     else:
         font_size = 82
-        margin_v = 390
+        margin_v = 470
     header = (
         "[Script Info]\n"
         "ScriptType: v4.00+\n"
@@ -388,10 +388,8 @@ def write_dynamic_ass(
                 f"{{\\1c&H00FFFFFF&}}{previous['caption']}{{\\r}}"
                 for previous in visible_words[:word_index]
             ]
-            duration_centiseconds = max(1, round((word["end"] - word["start"]) * 100))
             animation = (
-                f"\\kf{duration_centiseconds}"
-                "\\fscx72\\fscy72\\alpha&HFF&"
+                f"\\1c&H0000FFFF&\\fscx72\\fscy72\\alpha&HFF&"
                 "\\t(0,110,\\alpha&H00&\\fscx112\\fscy112)"
                 "\\t(110,190,\\fscx100\\fscy100)"
             )
@@ -540,7 +538,7 @@ def create_clips(
                     title_override,
                 )
                 title = series_title
-                title_subtitle = f"Partie {number}/{len(clips)}"
+                title_subtitle = f"Part {number}"
             else:
                 title = make_clip_title(clip["text"], title_override)
                 title_subtitle = ""
