@@ -165,7 +165,7 @@ with st.form("clip-form"):
         minimum = st.slider("Durée minimale (secondes)", min_value=10, max_value=60, value=20)
     with col2:
         maximum = st.slider("Durée maximale (secondes)", min_value=20, max_value=120, value=45)
-        model_size = st.selectbox("Qualité de transcription", ["tiny", "base", "small"], index=1)
+        model_size = st.selectbox("Qualité de transcription", ["tiny", "base"], index=0)
     language_choice = st.selectbox("Langue de la vidéo", ["Détection automatique", "Français", "English", "Español", "Deutsch"])
     submitted = st.form_submit_button("Créer mes clips", type="primary")
 
