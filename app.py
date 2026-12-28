@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import zipfile
 from pathlib import Path
+from typing import BinaryIO
 from urllib.parse import urlparse
 
 import numpy as np
@@ -143,7 +144,14 @@ def write_dynamic_ass(
     start: float,
     end: float,
     path: Path,
+    layout: str,
 ) -> None:
+    if layout == "Paysage conservé + texte en bas":
+        font_size = 58
+        margin_v = 245
+    else:
+        font_size = 70
+        margin_v = 390
     header = (
         "[Script Info]\n"
         "ScriptType: v4.00+\n"
@@ -156,9 +164,9 @@ def write_dynamic_ass(
         "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, "
         "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        "Style: Captions,DejaVu Sans,70,&H00FFFFFF,&H0000FFFF,"
+        f"Style: Captions,DejaVu Sans,{font_size},&H00FFFFFF,&H0000FFFF,"
         "&H00202020,&H80000000,-1,0,0,0,100,100,0,0,1,5,2,"
-        "2,100,100,390,1\n\n"
+        f"2,100,100,{margin_v},1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, "
         "Effect, Text\n"
@@ -216,8 +224,9 @@ def create_clips(
     maximum: int,
     model_size: str,
     language: str,
+    layout: str,
     uploaded_video_name: str | None = None,
-    uploaded_video: bytes | None = None,
+    uploaded_video: BinaryIO | None = None,
 ) -> tuple[bytes, list[dict]]:
     if not shutil.which("ffmpeg"):
         raise RuntimeError("FFmpeg n’est pas installé ou absent du PATH.")
@@ -312,16 +321,36 @@ def create_clips(
             stem = f"clip_{number:02}_{int(clip['start'])}s"
             output = work / f"{stem}.mp4"
             ass_path = work / f"{stem}.ass"
-            write_dynamic_ass(transcript_segments, clip["start"], clip["end"], ass_path)
+            write_dynamic_ass(transcript_segments, clip["start"], clip["end"], ass_path, layout)
             command = [
                 "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
                 "-ss", f"{clip['start']:.3f}", "-i", str(video), "-t", f"{duration:.3f}",
-                "-vf",
-                f"scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
-                f"ass='{ass_path.as_posix()}'",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-                "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(output),
             ]
+            if layout == "Paysage conservé + texte en bas":
+                filter_graph = (
+                    "[0:v]split=2[base][land];"
+                    "[base]scale=1080:1920:force_original_aspect_ratio=increase,"
+                    "crop=1080:1920,boxblur=24:12[bg];"
+                    "[land]scale=1080:1180:force_original_aspect_ratio=decrease[fg];"
+                    "[bg][fg]overlay=(W-w)/2:0,"
+                    "drawbox=y=1220:h=700:color=black@0.62:t=fill,"
+                    f"ass='{ass_path.as_posix()}'[outv]"
+                )
+                command.extend(["-filter_complex", filter_graph, "-map", "[outv]", "-map", "0:a?"])
+            else:
+                command.extend(
+                    [
+                        "-vf",
+                        f"scale=1080:1920:force_original_aspect_ratio=increase,"
+                        f"crop=1080:1920,ass='{ass_path.as_posix()}'",
+                    ]
+                )
+            command.extend(
+                [
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                    "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(output),
+                ]
+            )
             result = subprocess.run(command, capture_output=True, text=True)
             if result.returncode:
                 raise RuntimeError(f"FFmpeg n’a pas pu créer {output.name} : {result.stderr.strip()}")
@@ -351,6 +380,11 @@ with st.form("clip-form"):
         maximum = st.slider("Durée maximale (secondes)", min_value=20, max_value=120, value=45)
         model_size = st.selectbox("Qualité de transcription", ["tiny", "base"], index=0)
     language_choice = st.selectbox("Langue de la vidéo", ["Détection automatique", "Français", "English", "Español", "Deutsch"])
+    layout = st.selectbox(
+        "Mise en page du clip",
+        ["Vertical recadré", "Paysage conservé + texte en bas"],
+        help="Le mode paysage garde la vidéo entière dans son format d’origine en haut, avec les sous-titres dynamiques dans un panneau en bas.",
+    )
     submitted = st.form_submit_button("Créer mes clips", type="primary")
 
 if submitted:
@@ -366,6 +400,7 @@ if submitted:
             with st.spinner("Transcription et création des clips… La première transcription peut prendre du temps."):
                 archive, clips = create_clips(
                     url, clip_count, minimum, maximum, model_size, languages[language_choice],
+                    layout,
                     uploaded_file.name if uploaded_file else None,
                     uploaded_file if uploaded_file else None,
                 )
