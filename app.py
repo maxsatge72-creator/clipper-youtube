@@ -261,12 +261,7 @@ def write_title_card(
     title_line_height = round(font_size * 1.2)
     subtitle_line_height = round(font_size * 0.82)
     subtitle_gap = round(font_size * 0.12) if subtitle_lines else 0
-    card_height = (
-        title_line_height * len(title_lines)
-        + subtitle_gap
-        + subtitle_line_height * len(subtitle_lines)
-        + 2 * padding_y
-    )
+    card_height = title_line_height * len(title_lines) + 2 * padding_y
     card_x = (width - card_width) // 2
     card_y = round(height * 0.02)
     draw.rounded_rectangle(
@@ -293,7 +288,9 @@ def write_title_card(
             ((width - line_width) // 2, text_y - bounds[1]),
             line,
             font=subtitle_font,
-            fill=(15, 15, 15, 255),
+            fill=(255, 255, 255, 255),
+            stroke_width=max(2, round(font_size * 0.045)),
+            stroke_fill=(0, 0, 0, 255),
         )
         text_y += subtitle_line_height
     image.save(path)
