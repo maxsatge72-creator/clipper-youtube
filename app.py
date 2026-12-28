@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import zipfile
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, Callable
 from urllib.parse import urlparse
 
 import numpy as np
@@ -254,15 +254,22 @@ def create_clips(
     language: str,
     layout: str,
     add_emojis: bool,
+    output_size: tuple[int, int],
     uploaded_video_name: str | None = None,
     uploaded_video: BinaryIO | None = None,
+    progress_callback: Callable[[str, float], None] | None = None,
 ) -> tuple[bytes, list[dict]]:
+    def report(message: str, fraction: float) -> None:
+        if progress_callback:
+            progress_callback(message, min(1.0, max(0.0, fraction)))
+
     if not shutil.which("ffmpeg"):
         raise RuntimeError("FFmpeg n’est pas installé ou absent du PATH.")
 
     with tempfile.TemporaryDirectory(prefix="youtube-autoclip-") as temp_dir:
         work = Path(temp_dir)
         if uploaded_video is not None:
+            report("Préparation de la vidéo importée…", 0.02)
             extension = Path(uploaded_video_name or "").suffix.lower()
             if extension not in {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi"}:
                 raise RuntimeError("Format vidéo non pris en charge. Choisis un fichier MP4, MOV, M4V, MKV, WebM ou AVI.")
@@ -275,6 +282,7 @@ def create_clips(
             with video.open("wb") as destination:
                 shutil.copyfileobj(uploaded_video, destination, length=4 * 1024 * 1024)
         else:
+            report("Téléchargement de la vidéo…", 0.02)
             options = {
                 "format": "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
                 "outtmpl": str(work / "source.%(ext)s"),
@@ -295,6 +303,7 @@ def create_clips(
                 raise RuntimeError("Aucun fichier vidéo n’a été créé.")
             video = max(videos, key=lambda path: path.stat().st_size)
 
+        report("Extraction de l’audio…", 0.08)
         audio = work / "audio.pcm"
         extraction = subprocess.run(
             ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(video), "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "-acodec", "pcm_f32le", str(audio)],
@@ -309,16 +318,19 @@ def create_clips(
             raise RuntimeError("Aucun son n’a été détecté dans cette vidéo.")
 
         try:
+            report("Transcription rapide en cours…", 0.12)
             model = load_model(model_size)
-            transcript, _ = model.transcribe(
+            transcript_iterator, _ = model.transcribe(
                 audio_samples,
                 language=language or None,
                 vad_filter=True,
-                beam_size=5,
+                beam_size=1,
                 word_timestamps=True,
+                condition_on_previous_text=False,
             )
             transcript_segments = []
-            for item in transcript:
+            audio_duration = audio_samples.size / 16_000
+            for index, item in enumerate(transcript_iterator, start=1):
                 if item.end <= item.start or not item.text.strip():
                     continue
                 words = [
@@ -338,14 +350,20 @@ def create_clips(
                         "words": words,
                     }
                 )
+                if index % 20 == 0:
+                    fraction = 0.12 + 0.62 * min(item.end / max(audio_duration, 1), 1)
+                    report(f"Transcription en cours… {int(fraction / 0.74 * 100)} %", fraction)
         except (RuntimeError, OSError, ValueError) as error:
             raise RuntimeError(f"Transcription impossible : {error}") from error
 
+        report("Sélection des passages…", 0.76)
         clips = choose_clips(transcript_segments, clip_count, minimum, maximum)
         if not clips:
             raise RuntimeError("Aucun passage assez long n’a été détecté dans la transcription.")
 
+        width, height = output_size
         for number, clip in enumerate(clips, start=1):
+            report(f"Création du clip {number}/{len(clips)}…", 0.78 + 0.2 * (number - 1) / len(clips))
             duration = clip["end"] - clip["start"]
             stem = f"clip_{number:02}_{int(clip['start'])}s"
             output = work / f"{stem}.mp4"
@@ -361,11 +379,11 @@ def create_clips(
             if layout == "Paysage conservé + texte en bas":
                 filter_graph = (
                     "[0:v]split=2[base][land];"
-                    "[base]scale=1080:1920:force_original_aspect_ratio=increase,"
-                    "crop=1080:1920,boxblur=24:12[bg];"
-                    "[land]scale=1080:1180:force_original_aspect_ratio=decrease[fg];"
+                    f"[base]fps=30,scale={width // 4}:{height // 4}:force_original_aspect_ratio=increase,"
+                    f"crop={width // 4}:{height // 4},boxblur=5:2,scale={width}:{height}[bg];"
+                    f"[land]fps=30,scale={width}:{int(height * 0.615)}:force_original_aspect_ratio=decrease[fg];"
                     "[bg][fg]overlay=(W-w)/2:0,"
-                    "drawbox=y=1220:h=700:color=black@0.62:t=fill,"
+                    f"drawbox=y={int(height * 0.635)}:h={height - int(height * 0.635)}:color=black@0.62:t=fill,"
                     f"ass='{ass_path.as_posix()}'[outv]"
                 )
                 command.extend(["-filter_complex", filter_graph, "-map", "[outv]", "-map", "0:a?"])
@@ -373,14 +391,14 @@ def create_clips(
                 command.extend(
                     [
                         "-vf",
-                        f"scale=1080:1920:force_original_aspect_ratio=increase,"
-                        f"crop=1080:1920,ass='{ass_path.as_posix()}'",
+                        f"fps=30,scale={width}:{height}:force_original_aspect_ratio=increase,"
+                        f"crop={width}:{height},ass='{ass_path.as_posix()}'",
                     ]
                 )
             command.extend(
                 [
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-                    "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(output),
+                    "-c:v", "libx264", "-preset", "superfast", "-crf", "25",
+                    "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", str(output),
                 ]
             )
             result = subprocess.run(command, capture_output=True, text=True)
@@ -389,6 +407,7 @@ def create_clips(
             clip["filename"] = output.name
             clip["bytes"] = output.read_bytes()
 
+        report("Préparation du téléchargement…", 0.99)
         archive = io.BytesIO()
         with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
             for path in work.glob("clip_*.mp4"):
@@ -411,6 +430,11 @@ with st.form("clip-form"):
     with col2:
         maximum = st.slider("Durée maximale (secondes)", min_value=20, max_value=120, value=45)
         model_size = st.selectbox("Qualité de transcription", ["tiny", "base"], index=0)
+        quality_choice = st.selectbox(
+            "Qualité vidéo",
+            ["Rapide · 720p", "HD · 1080p (plus lent)"],
+            help="720p est recommandé pour générer plus vite sur l’hébergement gratuit.",
+        )
     language_choice = st.selectbox("Langue de la vidéo", ["Détection automatique", "Français", "English", "Español", "Deutsch"])
     layout = st.selectbox(
         "Mise en page du clip",
@@ -430,16 +454,29 @@ if submitted:
     else:
         languages = {"Détection automatique": "", "Français": "fr", "English": "en", "Español": "es", "Deutsch": "de"}
         try:
-            with st.spinner("Transcription et création des clips… La première transcription peut prendre du temps."):
+            progress_bar = st.progress(0, text="Préparation…")
+            status_box = st.status("Préparation du traitement…", expanded=False)
+
+            def update_progress(message: str, fraction: float) -> None:
+                status_box.update(label=message, state="running")
+                progress_bar.progress(fraction, text=message)
+
+            output_size = (720, 1280) if quality_choice == "Rapide · 720p" else (1080, 1920)
+            with status_box:
                 archive, clips = create_clips(
                     url, clip_count, minimum, maximum, model_size, languages[language_choice],
                     layout, add_emojis,
+                    output_size,
                     uploaded_file.name if uploaded_file else None,
                     uploaded_file if uploaded_file else None,
+                    update_progress,
                 )
+                status_box.update(label="Clips prêts au téléchargement", state="complete")
+                progress_bar.progress(1.0, text="Terminé")
             st.session_state["clip_archive"] = archive
             st.session_state["clip_results"] = clips
         except RuntimeError as error:
+            status_box.update(label="Le traitement a échoué", state="error")
             st.error(str(error))
 
 if "clip_archive" in st.session_state:
