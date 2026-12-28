@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 import numpy as np
 import streamlit as st
 import yt_dlp
+from PIL import Image, ImageDraw, ImageFont
 from faster_whisper import WhisperModel
 
 
@@ -34,6 +35,55 @@ def valid_youtube_url(value: str) -> bool:
 
 
 def choose_clips(segments: list[dict], count: int, minimum: int, maximum: int) -> list[dict]:
+    units = transcript_units(segments)
+    if not units:
+        return []
+
+    candidates: list[dict] = []
+    for first in range(len(units)):
+        start = max(0, units[first]["start"] - 0.15)
+        text_parts: list[str] = []
+        for last in range(first, len(units)):
+            end = units[last]["end"] + 0.25
+            duration = end - start
+            if duration > maximum:
+                break
+            text_parts.append(units[last]["text"])
+            text = " ".join(part for part in text_parts if part)
+            if duration < minimum:
+                continue
+            words = re.findall(r"\b[\w'-]+\b", text, flags=re.UNICODE)
+            if not words:
+                continue
+            rate = len(words) / max(duration, 1)
+            hooks = sum(bool(re.search(pattern, text, re.IGNORECASE)) for pattern in (r"[!?]", r"\b(mais|pourquoi|comment|incroyable|secret|erreur)\b"))
+            ends_sentence = bool(re.search(r"[.!?…][\"'’)]?$", units[last]["text"]))
+            target = (minimum + maximum) / 2
+            score = (
+                min(rate, 3.5)
+                + min(len(words) / 70, 1) * 0.35
+                + hooks * 0.12
+                + (0.3 if ends_sentence else -0.5)
+                - abs(duration - target) / maximum * 0.25
+            )
+            candidates.append({"start": start, "end": end, "text": text, "score": score})
+
+    candidates.sort(key=lambda item: item["score"], reverse=True)
+    selected: list[dict] = []
+    for candidate in candidates:
+        overlaps = any(
+            (overlap := min(candidate["end"], clip["end"]) - max(candidate["start"], clip["start"])) > 0
+            and overlap / max(1, min(candidate["end"] - candidate["start"], clip["end"] - clip["start"])) > 0.25
+            for clip in selected
+        )
+        if not overlaps:
+            selected.append(candidate)
+            if len(selected) == count:
+                break
+    return sorted(selected, key=lambda item: item["start"])
+
+
+def transcript_units(segments: list[dict]) -> list[dict]:
     words: list[dict] = []
     for segment in segments:
         segment_words = segment.get("words", [])
@@ -79,48 +129,136 @@ def choose_clips(segments: list[dict], count: int, minimum: int, maximum: int) -
             }
         )
 
-    candidates: list[dict] = []
-    for first in range(len(units)):
-        start = max(0, units[first]["start"] - 0.15)
-        text_parts: list[str] = []
-        for last in range(first, len(units)):
-            end = units[last]["end"] + 0.25
-            duration = end - start
-            if duration > maximum:
-                break
-            text_parts.append(units[last]["text"])
-            text = " ".join(part for part in text_parts if part)
-            if duration < minimum:
-                continue
-            words = re.findall(r"\b[\w'-]+\b", text, flags=re.UNICODE)
-            if not words:
-                continue
-            rate = len(words) / max(duration, 1)
-            hooks = sum(bool(re.search(pattern, text, re.IGNORECASE)) for pattern in (r"[!?]", r"\b(mais|pourquoi|comment|incroyable|secret|erreur)\b"))
-            ends_sentence = bool(re.search(r"[.!?…][\"'’)]?$", units[last]["text"]))
-            target = (minimum + maximum) / 2
-            score = (
-                min(rate, 3.5)
-                + min(len(words) / 70, 1) * 0.35
-                + hooks * 0.12
-                + (0.3 if ends_sentence else -0.5)
-                - abs(duration - target) / maximum * 0.25
-            )
-            candidates.append({"start": start, "end": end, "text": text, "score": score})
+    return units
 
-    candidates.sort(key=lambda item: item["score"], reverse=True)
-    selected: list[dict] = []
-    for candidate in candidates:
-        overlaps = any(
-            (overlap := min(candidate["end"], clip["end"]) - max(candidate["start"], clip["start"])) > 0
-            and overlap / max(1, min(candidate["end"] - candidate["start"], clip["end"] - clip["start"])) > 0.25
-            for clip in selected
+
+def choose_sequential_clips(
+    segments: list[dict],
+    count: int,
+    minimum: int,
+    maximum: int,
+    video_duration: float,
+) -> list[dict]:
+    units = transcript_units(segments)
+    clips: list[dict] = []
+    clip_start = 0.0
+    for _ in range(count):
+        if clip_start >= video_duration:
+            break
+        remaining = video_duration - clip_start
+        if remaining <= maximum:
+            clip_end = video_duration
+        else:
+            earliest = clip_start + minimum
+            latest = min(video_duration, clip_start + maximum)
+            natural_ends = [
+                unit["end"] for unit in units
+                if earliest <= unit["end"] <= latest
+            ]
+            if not natural_ends:
+                natural_ends = [
+                    unit["end"] for unit in units
+                    if clip_start < unit["end"] <= latest
+                ]
+            clip_end = max(natural_ends) if natural_ends else latest
+        if clip_end <= clip_start:
+            break
+        text = " ".join(
+            unit["text"] for unit in units
+            if unit["start"] < clip_end and unit["end"] > clip_start
         )
-        if not overlaps:
-            selected.append(candidate)
-            if len(selected) == count:
-                break
-    return sorted(selected, key=lambda item: item["start"])
+        clips.append(
+            {
+                "start": clip_start,
+                "end": clip_end,
+                "text": text,
+                "score": 0.0,
+            }
+        )
+        clip_start = clip_end
+    return clips
+
+
+def video_duration(path: Path) -> float:
+    result = subprocess.run(
+        [
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", str(path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode:
+        raise RuntimeError(f"Impossible de lire la durée de la vidéo : {result.stderr.strip()}")
+    try:
+        duration = float(result.stdout.strip())
+    except ValueError as error:
+        raise RuntimeError("La durée de la vidéo n’a pas pu être déterminée.") from error
+    if duration <= 0:
+        raise RuntimeError("La durée de la vidéo est invalide.")
+    return duration
+
+
+def make_clip_title(text: str, custom_title: str) -> str:
+    if custom_title.strip():
+        return custom_title.strip()
+    sentences = [sentence.strip() for sentence in re.split(r"(?<=[.!?])\s+", text) if sentence.strip()]
+    hooks = [sentence for sentence in sentences if "?" in sentence or "!" in sentence]
+    title = max(hooks, key=len) if hooks else (sentences[0] if sentences else text.strip())
+    title = re.sub(r"\s+", " ", title).strip()
+    words = title.split()
+    if len(words) > 9:
+        title = " ".join(words[:9]).rstrip(".,;:") + "…"
+    return title or "Le moment à retenir"
+
+
+def write_title_card(text: str, path: Path, width: int, height: int) -> None:
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    font_size = max(28, round(width * 0.058))
+    font_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+    font = ImageFont.truetype(font_path, font_size)
+    padding_x = round(width * 0.035)
+    padding_y = round(height * 0.018)
+    card_width = round(width * 0.9)
+    max_text_width = card_width - 2 * padding_x
+    lines: list[str] = []
+    current = ""
+    for word in text.split():
+        candidate = f"{current} {word}".strip()
+        if current and draw.textbbox((0, 0), candidate, font=font)[2] > max_text_width:
+            lines.append(current)
+            current = word
+        else:
+            current = candidate
+    if current:
+        lines.append(current)
+    if len(lines) > 2:
+        lines = lines[:2]
+        lines[1] = lines[1].rstrip(".,;:") + "…"
+    while lines and draw.textbbox((0, 0), lines[-1], font=font)[2] > max_text_width:
+        lines[-1] = lines[-1][:-2].rstrip() + "…"
+    line_height = round(font_size * 1.2)
+    card_height = line_height * len(lines) + 2 * padding_y
+    card_x = (width - card_width) // 2
+    card_y = round(height * 0.035)
+    draw.rounded_rectangle(
+        (card_x, card_y, card_x + card_width, card_y + card_height),
+        radius=round(font_size * 0.35),
+        fill=(255, 255, 255, 245),
+    )
+    text_y = card_y + padding_y
+    for line in lines:
+        bounds = draw.textbbox((0, 0), line, font=font)
+        line_width = bounds[2] - bounds[0]
+        draw.text(
+            ((width - line_width) // 2, text_y - bounds[1]),
+            line,
+            font=font,
+            fill=(15, 15, 15, 255),
+        )
+        text_y += line_height
+    image.save(path)
 
 
 def srt_time(seconds: float) -> str:
@@ -235,6 +373,8 @@ def create_clips(
     model_size: str,
     language: str,
     layout: str,
+    selection_mode: str,
+    title_override: str,
     output_size: tuple[int, int],
     uploaded_video_name: str | None = None,
     uploaded_video: BinaryIO | None = None,
@@ -284,6 +424,7 @@ def create_clips(
                 raise RuntimeError("Aucun fichier vidéo n’a été créé.")
             video = max(videos, key=lambda path: path.stat().st_size)
 
+        total_duration = video_duration(video)
         report("Extraction de l’audio…", 0.08)
         audio = work / "audio.pcm"
         extraction = subprocess.run(
@@ -338,7 +479,12 @@ def create_clips(
             raise RuntimeError(f"Transcription impossible : {error}") from error
 
         report("Sélection des passages…", 0.76)
-        clips = choose_clips(transcript_segments, clip_count, minimum, maximum)
+        if selection_mode == "Parties successives":
+            clips = choose_sequential_clips(
+                transcript_segments, clip_count, minimum, maximum, total_duration
+            )
+        else:
+            clips = choose_clips(transcript_segments, clip_count, minimum, maximum)
         if not clips:
             raise RuntimeError("Aucun passage assez long n’a été détecté dans la transcription.")
 
@@ -349,13 +495,20 @@ def create_clips(
             stem = f"clip_{number:02}_{int(clip['start'])}s"
             output = work / f"{stem}.mp4"
             ass_path = work / f"{stem}.ass"
+            title_path = work / f"{stem}_title.png"
+            title = make_clip_title(clip["text"], title_override)
+            if selection_mode == "Parties successives":
+                title = f"{title} · Partie {number}/{len(clips)}"
+            write_title_card(title, title_path, width, height)
             write_dynamic_ass(
                 transcript_segments, clip["start"], clip["end"], ass_path,
                 layout,
             )
             command = [
                 "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-                "-ss", f"{clip['start']:.3f}", "-i", str(video), "-t", f"{duration:.3f}",
+                "-ss", f"{clip['start']:.3f}", "-i", str(video),
+                "-loop", "1", "-framerate", "30", "-i", str(title_path),
+                "-t", f"{duration:.3f}",
             ]
             if layout == "Paysage conservé + texte en bas":
                 filter_graph = (
@@ -364,16 +517,21 @@ def create_clips(
                     f"crop={width // 4}:{height // 4},boxblur=5:2,scale={width}:{height},"
                     "drawbox=x=0:y=0:w=iw:h=ih:color=black@0.18:t=fill[bg];"
                     f"[land]fps=30,scale={width}:{int(height * 0.615)}:force_original_aspect_ratio=decrease[fg];"
-                    "[bg][fg]overlay=(W-w)/2:(H-h)/2,"
-                    f"ass='{ass_path.as_posix()}'[outv]"
+                    "[bg][fg]overlay=(W-w)/2:(H-h)/2[baseout];"
+                    f"[baseout]ass='{ass_path.as_posix()}'[captioned];"
+                    "[1:v]format=rgba[title];"
+                    "[captioned][title]overlay=0:0:enable='between(t,0,4)'[outv]"
                 )
                 command.extend(["-filter_complex", filter_graph, "-map", "[outv]", "-map", "0:a?"])
             else:
                 command.extend(
                     [
-                        "-vf",
-                        f"fps=30,scale={width}:{height}:force_original_aspect_ratio=increase,"
-                        f"crop={width}:{height},ass='{ass_path.as_posix()}'",
+                        "-filter_complex",
+                        f"[0:v]fps=30,scale={width}:{height}:force_original_aspect_ratio=increase,"
+                        f"crop={width}:{height},ass='{ass_path.as_posix()}'[captioned];"
+                        "[1:v]format=rgba[title];"
+                        "[captioned][title]overlay=0:0:enable='between(t,0,4)'[outv]",
+                        "-map", "[outv]", "-map", "0:a?",
                     ]
                 )
             command.extend(
@@ -404,9 +562,16 @@ with st.form("clip-form"):
         uploaded_file = st.file_uploader("Choisir une vidéo depuis les fichiers du téléphone", type=["mp4", "mov", "m4v", "mkv", "webm", "avi"], help="Taille maximale : 500 Mo.")
     else:
         url = st.text_input("Lien YouTube", placeholder="https://www.youtube.com/watch?v=...")
+    selection_mode = st.radio(
+        "Sélection des passages",
+        ["Moments forts (auto)", "Parties successives"],
+        help="Les parties sont prises dans l’ordre depuis le début, jusqu’au nombre choisi, avec des coupures aux pauses ou fins de phrases.",
+        horizontal=True,
+    )
     col1, col2 = st.columns(2)
     with col1:
-        clip_count = st.slider("Nombre de clips", min_value=1, max_value=8, value=1)
+        count_label = "Nombre de parties" if selection_mode == "Parties successives" else "Nombre de clips"
+        clip_count = st.slider(count_label, min_value=1, max_value=8, value=1)
         minimum = st.slider("Durée minimale (secondes)", min_value=10, max_value=60, value=50)
     with col2:
         maximum = st.slider("Durée maximale (secondes)", min_value=20, max_value=120, value=120)
@@ -421,6 +586,11 @@ with st.form("clip-form"):
         "Mise en page du clip",
         ["Vertical recadré", "Paysage conservé + texte en bas"],
         help="Le mode paysage garde la vidéo entière dans son format d’origine en haut, avec les sous-titres dynamiques dans un panneau en bas.",
+    )
+    title_override = st.text_input(
+        "Titre en haut (facultatif)",
+        placeholder="Laisse vide pour un titre auto captivant",
+        max_chars=90,
     )
     submitted = st.form_submit_button("Créer mes clips", type="primary")
 
@@ -444,12 +614,19 @@ if submitted:
             output_size = (720, 1280) if quality_choice == "Rapide · 720p" else (1080, 1920)
             with status_box:
                 archive, clips = create_clips(
-                    url, clip_count, minimum, maximum, model_size, languages[language_choice],
-                    layout,
-                    output_size,
-                    uploaded_file.name if uploaded_file else None,
-                    uploaded_file if uploaded_file else None,
-                    update_progress,
+                    url=url,
+                    clip_count=clip_count,
+                    minimum=minimum,
+                    maximum=maximum,
+                    model_size=model_size,
+                    language=languages[language_choice],
+                    layout=layout,
+                    selection_mode=selection_mode,
+                    title_override=title_override,
+                    output_size=output_size,
+                    uploaded_video_name=uploaded_file.name if uploaded_file else None,
+                    uploaded_video=uploaded_file if uploaded_file else None,
+                    progress_callback=update_progress,
                 )
                 status_box.update(label="Clips prêts au téléchargement", state="complete")
                 progress_bar.progress(1.0, text="Terminé")
